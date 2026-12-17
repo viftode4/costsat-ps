@@ -142,25 +142,36 @@ def build(free, cL, cR, cO):
 
 
 def solve(cnf, timeout):
-    # In-process CaDiCaL via pysat (no kissat binary needed; runs on Windows Python).
-    # Same return contract as the kissat path.
-    from pysat.solvers import Cadical153
-    import threading
-    s = Cadical153(bootstrap_with=cnf.cl)
-    timer = threading.Timer(timeout, s.interrupt)
-    timer.start()
-    res = s.solve_limited(expect_interrupt=True)
-    timer.cancel()
-    if res is None:
-        s.delete()
+    # Child process + hard kill: pysat's in-process interrupt did not stop CaDiCaL (run 50059884068, 13:14).
+    # The child solves one DIMACS file; the parent kills it at `timeout` seconds.
+    import subprocess, tempfile, json as _j
+    fd, path = tempfile.mkstemp(suffix='.cnf')
+    os.close(fd)
+    cnf.write(path)
+    code = ("import json,sys\n"
+            "from pysat.formula import CNF\n"
+            "from pysat.solvers import Cadical153\n"
+            "f = CNF(from_file=sys.argv[1])\n"
+            "s = Cadical153(bootstrap_with=f.clauses)\n"
+            "r = s.solve()\n"
+            "if not r:\n"
+            "    print('UNSAT', flush=True)\n"
+            "else:\n"
+            "    print('SAT', flush=True)\n"
+            "    print(json.dumps(s.get_model()), flush=True)\n")
+    try:
+        p = subprocess.run([sys.executable, '-c', code, path], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.unlink(path)
         return 'TIMEOUT', None
-    if res is False:
-        s.delete()
+    os.unlink(path)
+    out = p.stdout.strip().split('\n')
+    if not out or out[0] not in ('SAT', 'UNSAT'):
+        return 'ERROR', (p.stderr or '')[-400:]
+    if out[0] == 'UNSAT':
         return 'UNSAT', None
-    model = s.get_model()
-    s.delete()
     val = {}
-    for v in model:
+    for v in _j.loads(out[1]):
         val[abs(v)] = v > 0
     return 'SAT', val
 
